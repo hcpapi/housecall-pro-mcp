@@ -2875,9 +2875,11 @@ export function registerTools(
     price_dollars?: number;
     cost_dollars?: number;
     taxable?: boolean;
+    part_number?: string;
   }) => ({
     ...(a.name !== undefined ? { name: a.name } : {}),
     ...(a.description !== undefined ? { description: a.description } : {}),
+    ...(a.part_number !== undefined ? { part_number: a.part_number } : {}),
     ...(a.price_dollars !== undefined ? { price: Math.round(a.price_dollars * 100) } : {}),
     ...(a.cost_dollars !== undefined ? { cost: Math.round(a.cost_dollars * 100) } : {}),
     ...(a.taxable !== undefined ? { taxable: a.taxable } : {}),
@@ -2898,6 +2900,10 @@ export function registerTools(
         .describe("The category to file it under, from hcp_search_pricebook kind='material_categories'"),
       name: z.string(),
       description: z.string().optional(),
+      part_number: z
+        .string()
+        .optional()
+        .describe("The manufacturer's or supplier's part number, exactly as printed (for example 7006U or F10-48)"),
       price_dollars: z.number().optional().describe("What you sell it for, in dollars"),
       cost_dollars: z.number().optional().describe("What it costs you, in dollars"),
       taxable: z.boolean().optional(),
@@ -2920,7 +2926,7 @@ export function registerTools(
 
   tool(
     "hcp_update_pricebook_material",
-    "Change a price-book material: its name, description, price, cost or whether it is taxable. Fields you omit are left alone. " +
+    "Change a price-book material: its name, description, part number, price, cost or whether it is taxable. Fields you omit are left alone. " +
       WRITE_KEY_NOTE +
       MATERIAL_MONEY +
       "Nothing is sent to any customer. Estimates and invoices already written keep the figures they were written with; this changes what the price book offers next time.",
@@ -2928,6 +2934,10 @@ export function registerTools(
       material_uuid: z.string().describe("Material uuid (pbmat_...) from hcp_search_pricebook kind='materials'"),
       name: z.string().optional(),
       description: z.string().optional(),
+      part_number: z
+        .string()
+        .optional()
+        .describe("The manufacturer's or supplier's part number, exactly as printed (for example 7006U or F10-48). Send an empty string to clear it"),
       price_dollars: z.number().optional().describe("What you sell it for, in dollars"),
       cost_dollars: z.number().optional().describe("What it costs you, in dollars"),
       taxable: z.boolean().optional(),
@@ -2937,7 +2947,7 @@ export function registerTools(
       if (Object.keys(body).length === 0) {
         return errOut(
           `Nothing was named to change on material ${material_uuid}, so nothing was sent. ` +
-            "Pass at least one of name, description, price_dollars, cost_dollars or taxable.",
+            "Pass at least one of name, description, part_number, price_dollars, cost_dollars or taxable.",
         );
       }
       try {

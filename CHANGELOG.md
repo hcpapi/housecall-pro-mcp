@@ -3,6 +3,15 @@
 Release notes live on [GitHub Releases](https://github.com/hcpapi/housecall-pro-mcp/releases);
 this file is the summary per version.
 
+## Unreleased
+
+**Materials take a part number.** `hcp_create_pricebook_material` and
+`hcp_update_pricebook_material` accept `part_number`, the manufacturer's or
+supplier's number exactly as printed. Housecall Pro has always stored one on a
+material and returned it on reads; the tools simply never sent it, so a book
+could only get part numbers through the web app. Omit it and nothing changes.
+Send an empty string to clear it.
+
 ## 1.19.0 — 2026-10-14
 
 **The report opens in the conversation, and there is now a command line.**
