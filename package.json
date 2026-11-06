@@ -8,6 +8,13 @@
     "housecall-pro-mcp": "dist/index.js",
     "hcp": "dist/cli.js"
   },
+  "exports": {
+    ".": "./dist/index.js",
+    "./tools": "./dist/tools.js",
+    "./hcp": "./dist/hcp.js",
+    "./toolsets": "./dist/toolsets.js",
+    "./package.json": "./package.json"
+  },
   "files": [
     "dist",
     "README.md",

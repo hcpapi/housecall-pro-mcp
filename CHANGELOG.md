@@ -12,6 +12,10 @@ material and returned it on reads; the tools simply never sent it, so a book
 could only get part numbers through the web app. Omit it and nothing changes.
 Send an empty string to clear it.
 
+**Another server can import the tools.** The package now names its entry
+points, so a server built on top of this one can register the same tools and
+the same Housecall Pro client instead of copying them.
+
 ## 1.19.0 — 2026-10-14
 
 **The report opens in the conversation, and there is now a command line.**
