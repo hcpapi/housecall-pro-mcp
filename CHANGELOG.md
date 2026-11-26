@@ -3,7 +3,28 @@
 Release notes live on [GitHub Releases](https://github.com/hcpapi/housecall-pro-mcp/releases);
 this file is the summary per version.
 
-## Unreleased
+## 1.20.0 - 2026-11-26
+
+**Job lines can carry the price-book tie.** `hcp_add_job_line_items` and
+`hcp_update_job_line_item` take `service_item_id`, a price-book service
+(`olit_`) or material (`pbmat_`), and send the type that goes with it. The tie
+fills nothing in. Housecall Pro leaves the description empty and the cost at 0
+unless they come with the line, so read the item with `hcp_search_pricebook`
+and send its wording and cost too. A tie to an item the book no longer has is
+dropped with a 200 and the line lands plain, so both tools read the line back
+and say whether the tie held. `hcp_get_job_line_items` shows the tie. A tied
+material sent with no kind goes in as materials.
+
+**Writes wait their turn.** Housecall Pro sends `RateLimit-*` headers, and the
+job line-item write allows one request at a time. A second line sent within
+about a second gets a 429. The client now spaces writes by those headers, waits
+out a 429 for at least its reset, and retries up to three times. If an add of
+several lines still stops part way, the error lists the lines already on the
+job and the ones not sent, so none goes on twice. A 429 creates nothing, and
+the error says so.
+
+**A job's `original_estimate_id` names the option.** It is the estimate
+option's id (`est_`), and its description now says so.
 
 **Materials take a part number.** `hcp_create_pricebook_material` and
 `hcp_update_pricebook_material` accept `part_number`, the manufacturer's or

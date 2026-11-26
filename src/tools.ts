@@ -308,7 +308,8 @@ function trimJob(j: any, timeZone: string | null = null) {
     // A recurring visit (maintenance plan) is not a return trip; callers
     // separating callbacks from plan visits filter on this.
     recurrence_id: j?.recurrence_id ?? undefined,
-    // Set when the job was created through Housecall Pro's convert flow.
+    // Set when the job was created through Housecall Pro's convert flow, and
+    // it names the estimate OPTION (est_...), not the estimate (csr_...).
     // Its absence proves nothing: on a real book, none of 38 approved
     // estimates whose work was completed and paid carried the link -
     // shops book the job by hand and the estimate never learns.
@@ -720,6 +721,82 @@ function countAttachments(rows: any[]): number {
     (n, r) => n + (Array.isArray(r?.attachments) ? r.attachments.length : 0),
     0,
   );
+}
+
+/* ---------- the price-book tie on a job line ---------- */
+
+/**
+ * A job line can point at a price-book service or material. The id's prefix
+ * names the kind, and Housecall Pro takes the type as its own word for it:
+ * `organizational` for a service (olit_), `pricebook_material` for a material
+ * (pbmat_). It reads the type back in its own spelling
+ * (OrganizationalLineItemTemplate, Pricebook::Material), so the type is never
+ * compared on a read-back. Other prefixes, price forms among them, have not
+ * been exercised on a job line and are refused before anything is sent.
+ */
+export function priceBookTieType(id: string): "organizational" | "pricebook_material" | null {
+  if (/^olit_\w+$/.test(id)) return "organizational";
+  if (/^pbmat_\w+$/.test(id)) return "pricebook_material";
+  return null;
+}
+
+const SERVICE_ITEM_ID = z
+  .string()
+  .describe(
+    "Ties the line to a price-book service (olit_...) or material (pbmat_...), from hcp_search_pricebook. " +
+      "The tie fills nothing in: send the book's name, description, price and cost on the line as well.",
+  );
+
+function badTieRefusal(ids: string[]): string {
+  return (
+    `Not a price-book id this server can tie a job line to: ${ids.join(", ")}. Nothing was sent. ` +
+    "service_item_id takes a service id (olit_...) or a material id (pbmat_...); hcp_search_pricebook lists both."
+  );
+}
+
+/**
+ * Housecall Pro keeps a tie only to an item its price book still has. A tie to
+ * one it does not know, such as a service deleted in its own screens, is
+ * dropped with a 200 and the line lands plain. Only the re-read shows it.
+ */
+const TIE_DROPPED_NOTE =
+  "Housecall Pro dropped the price-book tie on a line marked tie_on_line false: the line is on the job, but plain. " +
+  "It does that without an error when the id is not in the price book any more, for example a service deleted in Housecall Pro. " +
+  'Check the id with hcp_search_pricebook. Topic "price-book-tie-fills-nothing" in hcp_api_notes has the rest.';
+
+/**
+ * What to say when a multi-line add stops part way. The lines go one request
+ * each, so the ones before the failure are on the job. Losing that is how a
+ * retry of "the whole add" puts them there twice.
+ */
+function partialLineAdd(
+  lines: Array<{ name: string }>,
+  added: any[],
+  failedAt: number,
+  e: unknown,
+): string {
+  const rateLimited = e instanceof HcpApiError && e.status === 429;
+  const parts = [
+    `Housecall Pro API error on line ${failedAt + 1} of ${lines.length} ("${lines[failedAt].name}"): ` +
+      `${(e instanceof Error ? e.message : String(e)).trim()}`,
+    rateLimited
+      ? "That line was not added."
+      : "Whether that line was added is not known from this answer. Read the job with hcp_get_job_line_items before sending it again.",
+  ];
+  if (added.length) {
+    const done = added.map((row, i) => `"${lines[i].name}" (${row?.id ?? "id not returned"})`);
+    parts.push(`Already on the job, do not send again: ${done.join(", ")}.`);
+  } else {
+    parts.push("No line from this call was added before it.");
+  }
+  const rest = lines.length - failedAt - 1;
+  if (rest > 0) parts.push(`Not sent: the ${rest} line(s) after it.`);
+  parts.push(
+    rateLimited
+      ? "To finish, wait a few seconds and send only the lines that were not added."
+      : "To finish, send only the lines that are not on the job.",
+  );
+  return parts.join(" ");
 }
 
 /* ---------- write verification ---------- */
@@ -2062,6 +2139,27 @@ export function registerTools(
     unit_cost: Math.round((li.unit_cost_dollars ?? 0) * 100),
   });
 
+  /**
+   * A job line, which may carry the price-book tie. Only job lines take it:
+   * the add and the single-line update are where it has been exercised, and the
+   * estimate routes ignore more than they keep (the estimate create drops a
+   * line's kind and taxable), so the estimate tools do not offer it.
+   */
+  const jobLineItemSchema = lineItemSchema.extend({
+    service_item_id: SERVICE_ITEM_ID.optional(),
+  });
+
+  const buildJobLineItem = (li: z.infer<typeof jobLineItemSchema>) => {
+    const type = li.service_item_id ? priceBookTieType(li.service_item_id) : null;
+    return {
+      ...buildLineItem(li),
+      // A tied material saved with no kind lands as labor, so the tie decides
+      // the default when the caller gave none.
+      ...(type === "pricebook_material" && li.kind === undefined ? { kind: "materials" } : {}),
+      ...(type ? { service_item_id: li.service_item_id, service_item_type: type } : {}),
+    };
+  };
+
   tool(
     "hcp_create_estimate",
     "Create a draft estimate with one or more options for a customer. " +
@@ -2276,24 +2374,72 @@ export function registerTools(
 
   tool(
     "hcp_add_job_line_items",
-    "Add one or more line items to a job. Prices in dollars. " + WRITE_KEY_NOTE,
+    "Add one or more line items to a job. Prices in dollars. " +
+      WRITE_KEY_NOTE +
+      "A line can carry service_item_id to tie it to a price-book service or material. The tie fills nothing in, so read the item with hcp_search_pricebook and send its name, description, price and cost too; the add reads the job back and says whether each tie held. " +
+      "Housecall Pro takes one line at a time, and the lines go in order. If the add stops part way, the answer lists the lines already on the job: send only the rest, never the whole list again.",
     {
       job_id: z.string(),
-      line_items: z.array(lineItemSchema).min(1),
+      line_items: z.array(jobLineItemSchema).min(1),
     },
     async ({ job_id, line_items }) => {
-      try {
-        const added: unknown[] = [];
-        for (const li of line_items) {
-          added.push(await hcp.post(`/jobs/${job_id}/line_items`, buildLineItem(li)));
+      const badTies = line_items
+        .map((li) => li.service_item_id)
+        .filter((id): id is string => id !== undefined && priceBookTieType(id) === null);
+      if (badTies.length) return errOut(badTieRefusal(badTies));
+
+      const added: any[] = [];
+      for (let i = 0; i < line_items.length; i++) {
+        try {
+          added.push(await hcp.post(`/jobs/${job_id}/line_items`, buildJobLineItem(line_items[i])));
+        } catch (e) {
+          // A single line that fails is the plain error, as it always was.
+          if (line_items.length === 1) return errOut(e);
+          return errOut(partialLineAdd(line_items, added, i, e));
         }
-        return out(
-          added,
-          "Line items added (dollars converted to cents) - each created row is echoed above. The job's total_amount and derived description follow from these; a 2xx is not proof they moved (topic \"patch-jobs-silent-200\" in hcp_api_notes), so confirm the rows and the new total with hcp_get_job_line_items.",
-        );
-      } catch (e) {
-        return errOut(e);
       }
+
+      const ADDED_NOTE =
+        "Line items added (dollars converted to cents) - each created row is echoed above. The job's total_amount and derived description follow from these; a 2xx is not proof they moved (topic \"patch-jobs-silent-200\" in hcp_api_notes), so confirm the rows and the new total with hcp_get_job_line_items.";
+      const tied = line_items
+        .map((li, i) => ({ i, id: li.service_item_id }))
+        .filter((t): t is { i: number; id: string } => typeof t.id === "string");
+      if (!tied.length) return out(added, ADDED_NOTE);
+
+      // The tie is the one part of the add a 200 says nothing about: a tie
+      // Housecall Pro does not recognise is dropped and the line lands plain.
+      // One read of the job's lines settles every tie at once.
+      let rows: any[] | null = null;
+      try {
+        rows = hcp.normalizeList(await hcp.request(`/jobs/${job_id}/line_items`)).items as any[];
+      } catch {
+        rows = null;
+      }
+      const ties = tied.map(({ i, id }) => {
+        const lineId = added[i]?.id;
+        const row = rows?.find((r) => r?.id === lineId);
+        const got = row && "service_item_id" in row ? row.service_item_id : undefined;
+        return {
+          line_item_id: lineId,
+          name: line_items[i].name,
+          service_item_id: id,
+          tie_on_line: got === undefined ? "unknown" : got === id,
+        };
+      });
+      const dropped = ties.some((t) => t.tie_on_line === false);
+      const unread = ties.some((t) => t.tie_on_line === "unknown");
+      return out(
+        { line_items_added: added, price_book_ties: ties },
+        [
+          ADDED_NOTE,
+          dropped ? TIE_DROPPED_NOTE : "",
+          unread
+            ? "A tie marked unknown could not be read back. Check that line with hcp_get_job_line_items, whose service_item_id shows the tie."
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" "),
+      );
     },
   );
 
@@ -3029,10 +3175,11 @@ export function registerTools(
 
   tool(
     "hcp_update_job_line_item",
-    "Change one line item on a job: its name, description, kind, quantity, price or cost. " +
+    "Change one line item on a job: its name, description, kind, quantity, price or cost, or tie it to a price-book item. " +
       WRITE_KEY_NOTE +
       "Prices in DOLLARS - this server converts to Housecall Pro's integer cents for you. " +
       "Housecall Pro requires the name on every update to this route, so pass it even when only a price is changing; an update without it is rejected. " +
+      "service_item_id ties the line to a price-book service or material in place, on the same line; the tie fills in no description or cost by itself. " +
       SYSTEM_ROWS_NOTE +
       "Changing a line item changes the job's total and its derived description. Nothing is sent to the customer by itself, though a customer who opens an invoice they were already sent sees the new figure.",
     {
@@ -3046,8 +3193,21 @@ export function registerTools(
       quantity: z.number().optional(),
       unit_price_dollars: z.number().optional().describe("Price per unit in dollars"),
       unit_cost_dollars: z.number().optional().describe("Your cost per unit in dollars"),
+      service_item_id: SERVICE_ITEM_ID.optional(),
     },
-    async ({ job_id, line_item_id, name, description, kind, quantity, unit_price_dollars, unit_cost_dollars }) => {
+    async ({
+      job_id,
+      line_item_id,
+      name,
+      description,
+      kind,
+      quantity,
+      unit_price_dollars,
+      unit_cost_dollars,
+      service_item_id,
+    }) => {
+      const tieType = service_item_id === undefined ? null : priceBookTieType(service_item_id);
+      if (service_item_id !== undefined && tieType === null) return errOut(badTieRefusal([service_item_id]));
       try {
         const sent = {
           name,
@@ -3058,8 +3218,13 @@ export function registerTools(
             ? { unit_price: Math.round(unit_price_dollars * 100) }
             : {}),
           ...(unit_cost_dollars !== undefined ? { unit_cost: Math.round(unit_cost_dollars * 100) } : {}),
+          ...(tieType ? { service_item_id, service_item_type: tieType } : {}),
         };
         const res = await put(`/jobs/${job_id}/line_items/${line_item_id}`, sent);
+        // The type reads back in Housecall Pro's own spelling, so it is left out
+        // of the comparison; the id alone says whether the tie held.
+        const { service_item_type: _type, ...comparable } = sent as Record<string, unknown>;
+        let tieDropped = false;
         // The line item is read back rather than trusting the 2xx: the answer
         // reports the change only when it is visible on the row.
         const verified = await verifyWrite(
@@ -3069,13 +3234,20 @@ export function registerTools(
             if (!Array.isArray(items)) return "unknown";
             const item = (items as any[]).find((li) => li?.id === line_item_id);
             if (!item) return "unknown";
-            return writeLanded(item, sent);
+            if (tieType && "service_item_id" in item && item.service_item_id !== service_item_id) {
+              tieDropped = true;
+              return false;
+            }
+            return writeLanded(item, comparable);
           },
           "the job's line items",
         );
         return out(
           verified,
-          "The job's total and derived description follow from its line items.",
+          "The job's total and derived description follow from its line items." +
+            (tieDropped
+              ? " The line does not carry the price-book tie that was sent. Housecall Pro drops a tie without an error when the id is not in the price book any more, for example a service deleted in Housecall Pro. Check the id with hcp_search_pricebook."
+              : ""),
         );
       } catch (e) {
         return errOut(e);
@@ -3683,7 +3855,7 @@ export function registerTools(
 
   tool(
     "hcp_get_job_line_items",
-    "Get one job's line items, with money converted to dollars.",
+    "Get one job's line items, with money converted to dollars. A line tied to the price book carries service_item_id (olit_... for a service, pbmat_... for a material).",
     { job_id: z.string().describe("The job id, job_-prefixed") },
     async ({ job_id }) => {
       try {
@@ -3697,6 +3869,10 @@ export function registerTools(
           unit_price_dollars: centsToDollars(li?.unit_price),
           unit_cost_dollars: centsToDollars(li?.unit_cost),
           taxable: li?.taxable,
+          // The price-book tie, in Housecall Pro's read-back spelling of the
+          // type (OrganizationalLineItemTemplate, Pricebook::Material).
+          service_item_id: li?.service_item_id || undefined,
+          service_item_type: li?.service_item_type || undefined,
         }));
         return out(
           { count: items.length, line_items: items },
