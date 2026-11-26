@@ -229,12 +229,21 @@ const LIST_KEYS = [
 ];
 
 /**
- * How long to wait before a retry. Housecall Pro publishes no rate limit and no
- * X-RateLimit-* headers, so a Retry-After on a 429 is the only real backoff
- * signal it gives, honour it when present (seconds, or an HTTP date), capped so
- * a hostile value can't stall the client, and fall back to a fixed ramp.
+ * How long to wait before a retry.
+ *
+ * Housecall Pro answers with unprefixed RateLimit-Limit, RateLimit-Remaining
+ * and RateLimit-Reset headers (not X-RateLimit-*). Reads get a large budget.
+ * The job line-item write allows one request at a time: a second one sent a
+ * quarter of a second later is a 429 with no Retry-After, every time, and a
+ * retry a second or two later goes through. The key is shared with anything
+ * else using it, so a fixed gap is no guarantee.
+ *
+ * So the wait is the largest of a doubling floor, Retry-After (seconds or an
+ * HTTP date) and RateLimit-Reset (seconds), capped so a hostile value can't
+ * stall the client.
  */
 export function retryDelayMs(res: Response, attempt: number, baseMs: number): number {
+  let wait = baseMs * 2 ** attempt;
   const ra = res.headers.get("retry-after");
   if (ra) {
     let ms = NaN;
@@ -244,10 +253,35 @@ export function retryDelayMs(res: Response, attempt: number, baseMs: number): nu
       const when = Date.parse(ra);
       if (!Number.isNaN(when)) ms = when - Date.now();
     }
-    if (Number.isFinite(ms) && ms >= 0) return Math.min(ms, 30000);
+    if (Number.isFinite(ms) && ms >= 0) wait = Math.max(wait, ms);
   }
-  return baseMs * (attempt + 1);
+  const reset = rateLimitResetMs(res);
+  if (reset !== null) wait = Math.max(wait, reset);
+  return Math.min(wait, 30000);
 }
+
+/** RateLimit-Reset as milliseconds, or null when the answer carries none. */
+function rateLimitResetMs(res: Response): number | null {
+  const raw = res.headers.get("ratelimit-reset");
+  if (raw === null || raw.trim() === "") return null;
+  const secs = Number(raw);
+  return Number.isFinite(secs) && secs >= 0 ? secs * 1000 : null;
+}
+
+/** Retries a write gets on a 429 before the 429 is reported. */
+const WRITE_RETRIES = 3;
+
+/**
+ * Added to RateLimit-Reset before the next write goes out. The reset is
+ * rounded to whole seconds, and a write sent on the boundary meets the limit
+ * it was waiting for.
+ */
+const WRITE_PACE_MARGIN_MS = 750;
+
+/** The longest a write is held for pacing, whatever the headers say. */
+const WRITE_PACE_CAP_MS = 10000;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export class HcpClient {
   constructor(
@@ -257,6 +291,28 @@ export class HcpClient {
 
   /** Memoised /company lookup behind accountTimeZone(); null means "not known". */
   private timeZonePromise?: Promise<string | null>;
+
+  /**
+   * The earliest moment the next write may go out. Set from the last write's
+   * answer: when it says the budget is spent, the next write waits for the
+   * reset rather than spending a 429 to find out. Per client, so two processes
+   * on the same key are covered only by the retry.
+   */
+  private nextWriteAt = 0;
+
+  private async paceWrite(): Promise<void> {
+    const wait = this.nextWriteAt - Date.now();
+    if (wait > 0) await sleep(Math.min(wait, WRITE_PACE_CAP_MS));
+  }
+
+  private notePace(res: Response): void {
+    const raw = res.headers.get("ratelimit-remaining");
+    const remaining = raw === null || raw.trim() === "" ? NaN : Number(raw);
+    if (!Number.isFinite(remaining) || remaining > 0) return;
+    const reset = rateLimitResetMs(res) ?? 1000;
+    const hold = Math.min(reset + WRITE_PACE_MARGIN_MS, WRITE_PACE_CAP_MS);
+    this.nextWriteAt = Math.max(this.nextWriteAt, Date.now() + hold);
+  }
 
   /**
    * An upstream body, made safe to hand to the model. Redaction runs BEFORE
@@ -383,7 +439,10 @@ export class HcpClient {
     }
   }
 
-  /** Writes retry only on 429; a failed write is never blindly repeated. */
+  /**
+   * Writes retry only on 429, which creates nothing; a failed write is never
+   * blindly repeated. Each write first waits out the pacing the last one set.
+   */
   async patch(path: string, body: unknown): Promise<any> {
     return this.write("PATCH", path, body);
   }
@@ -403,6 +462,7 @@ export class HcpClient {
 
   private async write(method: string, path: string, body: unknown): Promise<any> {
     for (let attempt = 0; ; attempt++) {
+      await this.paceWrite();
       const res = await fetch(this.baseUrl + path, {
         method,
         headers: {
@@ -412,6 +472,7 @@ export class HcpClient {
         },
         body: JSON.stringify(body),
       });
+      this.notePace(res);
       if (res.ok) {
         // A delete can answer 204 with no body at all.
         const text = await res.text();
@@ -423,8 +484,8 @@ export class HcpClient {
         }
       }
       const requestId = res.headers.get("x-request-id") ?? undefined;
-      if (res.status === 429 && attempt < 2) {
-        await new Promise((r) => setTimeout(r, retryDelayMs(res, attempt, 1500)));
+      if (res.status === 429 && attempt < WRITE_RETRIES) {
+        await sleep(retryDelayMs(res, attempt, 1500));
         continue;
       }
       let detail = "";
@@ -437,6 +498,14 @@ export class HcpClient {
         throw new HcpApiError(
           `${res.status} ${res.status === 401 ? "Unauthorized" : "Forbidden"} on write. ${explainRefusal(detail, method, path)} ${detail}`,
           res.status,
+          requestId,
+          detail,
+        );
+      }
+      if (res.status === 429) {
+        throw new HcpApiError(
+          `Housecall Pro rate limit (HTTP 429) for ${method} ${path}, still answering after ${WRITE_RETRIES} retries. A 429 creates nothing, so this write did not happen. ${detail}`,
+          429,
           requestId,
           detail,
         );
@@ -464,11 +533,13 @@ export class HcpClient {
         new Blob([file.bytes as unknown as BlobPart], { type: file.contentType }),
         file.filename,
       );
+      await this.paceWrite();
       const res = await fetch(this.baseUrl + path, {
         method: "POST",
         headers: { Authorization: `Token ${this.apiKey}`, Accept: "application/json" },
         body: form,
       });
+      this.notePace(res);
       if (res.ok) {
         const text = await res.text();
         if (!text.trim()) return {};
@@ -482,8 +553,8 @@ export class HcpClient {
       // An upload is NOT idempotent: a retry that lands after a success the
       // client never saw leaves two files on the job. Only 429 is retried,
       // because that one provably did not reach the handler.
-      if (res.status === 429 && attempt < 2) {
-        await new Promise((r) => setTimeout(r, retryDelayMs(res, attempt, 1500)));
+      if (res.status === 429 && attempt < WRITE_RETRIES) {
+        await sleep(retryDelayMs(res, attempt, 1500));
         continue;
       }
       let detail = "";

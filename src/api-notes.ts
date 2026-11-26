@@ -503,6 +503,50 @@ export const API_NOTES: ApiNote[] = [
     kind: "silent",
   },
   {
+    id: "price-book-tie-fills-nothing",
+    tags: [
+      "price book",
+      "pricebook",
+      "service",
+      "material",
+      "service_item_id",
+      "service_item_type",
+      "tie",
+      "link",
+      "line item",
+      "description",
+      "cost",
+      "olit_",
+      "pbmat_",
+    ],
+    what:
+      "A job line item can be tied to a price-book service (olit_...) or material (pbmat_...) when it is added or updated, by sending service_item_id with service_item_type. The tie fills nothing in: the line's description stays empty and its cost stays 0 unless they are sent with it, so a tied line sent with no description shows the customer no text. A tie to an id the book no longer has, such as a service deleted in Housecall Pro, is dropped with a 200 and the line lands as a plain one.",
+    handling:
+      "hcp_add_job_line_items and hcp_update_job_line_item take service_item_id and work out the type from the prefix. Read the item with hcp_search_pricebook first and send its name, description, price and cost on the line. Both tools read the line back and say whether the tie held; hcp_get_job_line_items shows service_item_id on a tied line.",
+    kind: "silent",
+  },
+  {
+    id: "line-item-writes-one-at-a-time",
+    tags: [
+      "429",
+      "rate limit",
+      "ratelimit",
+      "too many requests",
+      "throttle",
+      "line item",
+      "line items",
+      "write",
+      "retry",
+      "duplicate",
+      "twice",
+    ],
+    what:
+      "Housecall Pro answers with RateLimit-Limit, RateLimit-Remaining and RateLimit-Reset headers. Reads get a large budget. The job line-item write allows one request at a time: a second line sent within about a second is answered with HTTP 429 and no Retry-After. A 429 creates nothing, and the same write a second or two later goes through. The key is shared with anything else using it, so a fixed gap is no guarantee.",
+    handling:
+      "This server spaces its writes by those headers and waits out a 429 before retrying, up to three times. If an add of several lines still stops on a 429, the lines before it are on the job and the answer lists them: do not send those again, or they land twice. Send only the lines not added, after a short wait.",
+    kind: "shape",
+  },
+  {
     id: "job-has-no-invoice-yet",
     tags: [
       "invoice",

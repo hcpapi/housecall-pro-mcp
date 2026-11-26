@@ -117,7 +117,7 @@ export const jobRow = z
     address_street: str(),
     recurrence_id: str(),
     original_estimate_id: str(
-      "Set only when the job came through the convert flow. Its absence is not evidence the work was never done",
+      "Set only when the job came through the convert flow, and then it is the estimate OPTION's id (est_...), not the estimate's csr_ id. Its absence is not evidence the work was never done",
     ),
     employees: arr(employeeRef),
     total_dollars: num("Converted from Housecall Pro's integer cents"),

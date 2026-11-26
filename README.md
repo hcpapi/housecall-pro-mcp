@@ -72,6 +72,8 @@ an error.
 | The invoice document is a very long HTML page, not a PDF. | Returns the opening of the page and says how much of it that was. |
 | Attachments have no route of their own, `GET` on a job's attachments path serves an HTML 404, but `expand[]=attachments` returns them with a signed download link. | Asks with `expand` and hands back the files. The link is minted per request, so it is fetched when given and never stored. |
 | Some routes answer only on `PUT`, and a `POST` to the same path returns an HTML 404 page, which reads as "no such route" rather than as the wrong method. | Uses the method each route actually takes, so dispatching a crew and bulk line-item updates work instead of looking absent. |
+| A job line item can be tied to a price-book service or material, but the tie fills in no description or cost, and a tie to an item the book no longer has is dropped with a 200. | Takes `service_item_id` on job lines, works out the type from the id, and reads the line back to say whether the tie held. |
+| The job line-item write allows one request at a time. A second line sent within about a second gets a 429, which creates nothing. | Spaces writes by the `RateLimit-*` headers and waits out a 429. If an add still stops part way, it lists the lines already on the job so none is sent twice. |
 
 **Never trust a 2xx on a Housecall Pro write.** Read the record back. Several
 routes answer 200 without changing anything, which is why the rows above exist.
@@ -247,7 +249,7 @@ Needs a full-access key.
 | `hcp_create_customer` · `hcp_update_customer` | Create a customer, or change one's fields |
 | `hcp_create_customer_address` | Add a service address to a customer |
 | `hcp_create_job` | Create an unscheduled job |
-| `hcp_add_job_line_items` | Add line items to a job |
+| `hcp_add_job_line_items` | Add line items to a job, each one optionally tied to a price-book item |
 | `hcp_update_job_line_item` · `hcp_delete_job_line_item` | Change one line item on a job, or take it off |
 | `hcp_update_job_line_items` | Change several of a job's line items in one call |
 | `hcp_add_job_note` · `hcp_delete_job_note` | Add an internal note, or take one off. The delete is confirmed by re-reading the job |
